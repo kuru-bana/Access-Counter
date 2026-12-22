@@ -1,0 +1,74 @@
+name: seed-sync
+on:
+  schedule:
+    - cron: '10 15 * * *'  # 毎日 0:10 JST（GitHub側の遅延で実際は明け方に走る）
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: seed-sync
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch live count and update seed
+        run: |
+          curl -sS --retry 5 --retry-delay 10 --max-time 120 \
+            https://choco-access-counter.onrender.com/api/count/current -o /tmp/live.json
+          python3 - <<'PY'
+          import json, datetime
+          live = json.load(open('/tmp/live.json'))
+          counter = json.load(open('counter.json'))
+          backup = json.load(open('Choco-tube-plus.json'))
+          seed = max(counter.get('count', 0), backup.get('total', 0))
+          date = live.get('date') or datetime.datetime.now(
+              datetime.timezone(datetime.timedelta(hours=9))).strftime('%Y-%m-%d')
+          daily = dict(counter.get('daily') or {})
+          history = dict(backup.get('history') or {})
+
+          # 前回取得時点の「その日の途中までの数」しか入っていない日を、
+          # 累計の差から1日分の実数に直す。
+          # 前回: 累計seed・日付prev_date・その日の途中prev_partial
+          # 今回: 累計live.count・今日の途中live.today
+          # prev_dateの1日分 = (今回の0時時点の累計) - (前回の0時時点の累計)
+          #                  = (live.count - live.today) - (seed - prev_partial)
+          if daily:
+              prev_date = max(daily)
+              prev_partial = daily[prev_date]
+              gap = (datetime.date.fromisoformat(date)
+                     - datetime.date.fromisoformat(prev_date)).days
+              if gap == 1 and seed > 0:
+                  full = (live['count'] - live.get('today', 0)) - (seed - prev_partial)
+                  if full > prev_partial:
+                      daily[prev_date] = full
+                      history[prev_date] = max(history.get(prev_date, 0), full)
+                      print(f"backfill {prev_date}: {prev_partial} -> {full}")
+
+          # 過去分の一度きりの訂正（累計差から算出済み）。次回実行で両JSONに反映される。
+          for d, v in {'2026-12-18': 733, '2026-12-19': 937, '2026-12-20': 1042,
+                       '2026-12-21': 1562}.items():
+              if daily.get(d, 0) < v:
+                  daily[d] = v
+              if history.get(d, 0) < v:
+                  history[d] = v
+
+          if live['count'] <= seed and daily == (counter.get('daily') or {}):
+              print(f"live {live['count']} <= seed {seed}, skip")
+              raise SystemExit(0)
+          total = max(live['count'], seed)
+          daily[date] = max(daily.get(date, 0), live.get('today', 0))
+          history[date] = max(history.get(date, 0), live.get('today', 0))
+          json.dump({'count': total, 'daily': dict(sorted(daily.items()))},
+                    open('counter.json', 'w'), indent=2)
+          json.dump({'total': total, 'last_updated': date,
+                     'today': history[date], 'history': dict(sorted(history.items()))},
+                    open('Choco-tube-plus.json', 'w'), indent=2)
+          print(f"seed {seed} -> {total}")
+          PY
+      - name: Commit if changed
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add counter.json Choco-tube-plus.json
+          git diff --cached --quiet || git commit -m "[seed] $(date -u +%F) sync counter"
+          git push
